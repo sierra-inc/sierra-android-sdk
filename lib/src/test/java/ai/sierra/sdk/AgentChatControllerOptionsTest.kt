@@ -245,7 +245,7 @@ class AgentChatControllerOptionsTest {
             conversationID = "external-123",
         ) { webView ->
             assertCleanUrl(webView)
-            val payload = initialConversation(webView)
+            val payload = webView.initialConversation()
             assertEquals("user-identity-token", payload.getString("userIdentityToken"))
             assertEquals("conversationID", payload.getJSONObject("target").getString("kind"))
             assertEquals("external-123", payload.getJSONObject("target").getString("conversationID"))
@@ -261,7 +261,7 @@ class AgentChatControllerOptionsTest {
                 conversationID = "external-123",
             ) { webView ->
                 assertCleanUrl(webView)
-                val payload = initialConversation(webView)
+                val payload = webView.initialConversation()
                 assertFalse(payload.has("userIdentityToken"))
                 assertEquals("none", payload.getJSONObject("target").getString("kind"))
                 assertFalse(webView.lastAdditionalHttpHeaders.containsKey("X-Sierra-User-Identity-Token"))
@@ -277,7 +277,7 @@ class AgentChatControllerOptionsTest {
             conversationID = "external-123",
         ) { webView ->
             assertCleanUrl(webView)
-            val target = initialConversation(webView).getJSONObject("target")
+            val target = webView.initialConversation().getJSONObject("target")
             assertEquals("state", target.getString("kind"))
             assertEquals("opaque-state-with-\\-and-\"-and-\u2028", target.getString("state"))
             assertFalse(target.has("conversationID"))
@@ -306,9 +306,8 @@ class AgentChatControllerOptionsTest {
         val savedState = Bundle()
         try {
             original.initialize()
-            val bridge = shadowOf(original.chatWebView()).getJavascriptInterface("AndroidSDK")
-            bridge.javaClass.getMethod("onUserIdentityTokenExpiry", String::class.java)
-                .invoke(bridge, "identity-refresh")
+            val chat = shadowOf(original.chatWebView())
+            chat.postChatMessage("onUserIdentityTokenExpiry", "callbackId" to "identity-refresh")
             replyToIdentityRefresh(SecretExpiryResult.Success("refreshed-identity-token"))
             shadowOf(Looper.getMainLooper()).idle()
             original.setPageLoaded(true)
@@ -330,7 +329,7 @@ class AgentChatControllerOptionsTest {
             )
             assertEquals(
                 "refreshed-identity-token",
-                initialConversation(webView).getString("userIdentityToken"),
+                webView.initialConversation().getString("userIdentityToken"),
             )
         } finally {
             restored.dispose()
@@ -344,10 +343,9 @@ class AgentChatControllerOptionsTest {
         val savedState = Bundle()
         try {
             original.initialize()
-            val bridge = shadowOf(original.chatWebView()).getJavascriptInterface("AndroidSDK")
-            bridge.javaClass.getMethod("onConversationStart", String::class.java)
-                .invoke(bridge, "conv-abandoned")
-            bridge.javaClass.getMethod("onShowConversationList").invoke(bridge)
+            val chat = shadowOf(original.chatWebView())
+            chat.postChatMessage("onConversationIDAvailable", "unprefixedConversationID" to "conv-abandoned")
+            chat.postChatMessage("onShowConversationList")
             original.setPageLoaded(true)
             original.saveState(savedState)
         } finally {
@@ -359,15 +357,13 @@ class AgentChatControllerOptionsTest {
         try {
             restored.initialize(savedState)
             val webView = shadowOf(restored.chatWebView())
-            assertEquals("none", initialConversation(webView).getJSONObject("target").getString("kind"))
+            assertEquals("none", webView.initialConversation().getJSONObject("target").getString("kind"))
             // The controller opened chat by default, so only the saved list state can bring the
             // embed back to the list.
             assertEquals("true", Uri.parse(webView.lastLoadedUrl).getQueryParameter("showConversationListByDefault"))
             // Picking a conversation from the list leaves the list behind again.
-            val bridge = webView.getJavascriptInterface("AndroidSDK")
-            bridge.javaClass.getMethod("onHideConversationList").invoke(bridge)
-            bridge.javaClass.getMethod("onConversationStart", String::class.java)
-                .invoke(bridge, "conv-selected")
+            webView.postChatMessage("onHideConversationList")
+            webView.postChatMessage("onConversationIDAvailable", "unprefixedConversationID" to "conv-selected")
             restored.setPageLoaded(true)
             restored.saveState(selectedState)
         } finally {
@@ -378,7 +374,7 @@ class AgentChatControllerOptionsTest {
         try {
             reselected.initialize(selectedState)
             val webView = shadowOf(reselected.chatWebView())
-            val target = initialConversation(webView).getJSONObject("target")
+            val target = webView.initialConversation().getJSONObject("target")
             assertEquals("conv-selected", target.getString("conversationID"))
             assertNull(Uri.parse(webView.lastLoadedUrl).getQueryParameter("showConversationListByDefault"))
         } finally {
@@ -393,12 +389,12 @@ class AgentChatControllerOptionsTest {
         val savedState = Bundle()
         try {
             original.initialize()
-            val bridge = shadowOf(original.chatWebView()).getJavascriptInterface("AndroidSDK")
+            val chat = shadowOf(original.chatWebView())
             // Opening the list clears the store first and then reports the list.
-            bridge.javaClass.getMethod("clearStorage").invoke(bridge)
-            bridge.javaClass.getMethod("onShowConversationList").invoke(bridge)
+            chat.postChatMessage("clearStorage")
+            chat.postChatMessage("onShowConversationList")
             // Starting a new chat from the list clears the store before the list reports hiding.
-            bridge.javaClass.getMethod("clearStorage").invoke(bridge)
+            chat.postChatMessage("clearStorage")
             original.setPageLoaded(true)
             original.saveState(savedState)
         } finally {
@@ -409,7 +405,7 @@ class AgentChatControllerOptionsTest {
         try {
             restored.initialize(savedState)
             val webView = shadowOf(restored.chatWebView())
-            assertEquals("none", initialConversation(webView).getJSONObject("target").getString("kind"))
+            assertEquals("none", webView.initialConversation().getJSONObject("target").getString("kind"))
             assertNull(Uri.parse(webView.lastLoadedUrl).getQueryParameter("showConversationListByDefault"))
         } finally {
             restored.dispose()
@@ -425,10 +421,9 @@ class AgentChatControllerOptionsTest {
         val savedState = Bundle()
         try {
             original.initialize()
-            val bridge = shadowOf(original.chatWebView()).getJavascriptInterface("AndroidSDK")
-            bridge.javaClass.getMethod("onConversationStart", String::class.java)
-                .invoke(bridge, "external-123")
-            bridge.javaClass.getMethod("onShowConversationList").invoke(bridge)
+            val chat = shadowOf(original.chatWebView())
+            chat.postChatMessage("onConversationIDAvailable", "unprefixedConversationID" to "external-123")
+            chat.postChatMessage("onShowConversationList")
             original.setPageLoaded(true)
             original.saveState(savedState)
         } finally {
@@ -444,7 +439,7 @@ class AgentChatControllerOptionsTest {
         try {
             restored.initialize(savedState)
             val webView = shadowOf(restored.chatWebView())
-            val payload = initialConversation(webView)
+            val payload = webView.initialConversation()
             assertEquals("other-identity-token", payload.getString("userIdentityToken"))
             assertEquals("external-123", payload.getJSONObject("target").getString("conversationID"))
             assertNull(Uri.parse(webView.lastLoadedUrl).getQueryParameter("showConversationListByDefault"))
@@ -467,17 +462,20 @@ class AgentChatControllerOptionsTest {
             try {
                 original.initialize()
                 val webView = shadowOf(original.chatWebView())
-                val bridge = webView.getJavascriptInterface("AndroidSDK")
                 // Until the embed resolves the target, a reload still needs it.
-                assertNotEquals("none", initialConversation(webView).getJSONObject("target").getString("kind"))
-                bridge.javaClass.getMethod("onConversationStart", String::class.java)
-                    .invoke(bridge, "conv-resolved")
+                assertNotEquals("none", webView.initialConversation().getJSONObject("target").getString("kind"))
+                webView.postChatMessage("onConversationIDAvailable", "unprefixedConversationID" to "conv-resolved")
                 // Resolution alone does not consume the target: a recreation now resumes the live
                 // conversation the embed reported.
-                val resolvedTarget = initialConversation(webView).getJSONObject("target")
+                val resolvedTarget = recreatedInitialConversation(
+                    original,
+                    options,
+                    conversationState,
+                    conversationID,
+                ).getJSONObject("target")
                 assertEquals("conversationID", resolvedTarget.getString("kind"))
                 assertEquals("conv-resolved", resolvedTarget.getString("conversationID"))
-                bridge.javaClass.getMethod("onShowConversationList").invoke(bridge)
+                webView.postChatMessage("onShowConversationList")
                 original.setPageLoaded(true)
                 original.saveState(savedState)
             } finally {
@@ -492,7 +490,7 @@ class AgentChatControllerOptionsTest {
             try {
                 restored.initialize(savedState)
                 val webView = shadowOf(restored.chatWebView())
-                val payload = initialConversation(webView)
+                val payload = webView.initialConversation()
                 assertEquals("none", payload.getJSONObject("target").getString("kind"))
                 assertEquals("identity-token", payload.getString("userIdentityToken"))
                 assertEquals("true", Uri.parse(webView.lastLoadedUrl).getQueryParameter("showConversationListByDefault"))
@@ -510,14 +508,15 @@ class AgentChatControllerOptionsTest {
         try {
             original.initialize()
             val webView = shadowOf(original.chatWebView())
-            val bridge = webView.getJavascriptInterface("AndroidSDK")
-            bridge.javaClass.getMethod("onConversationStart", String::class.java)
-                .invoke(bridge, "conv-resolved")
+            webView.postChatMessage("onConversationIDAvailable", "unprefixedConversationID" to "conv-resolved")
             // Without an identity the embed cannot resume by ID and keeps resolved credentials in
             // memory, so the state stays the only way back into the conversation.
-            assertEquals("state", initialConversation(webView).getJSONObject("target").getString("kind"))
-            bridge.javaClass.getMethod("storeValue", String::class.java, String::class.java)
-                .invoke(bridge, "embed-chat-test-token", """{"conversationEnded":false}""")
+            assertEquals(
+                "state",
+                recreatedInitialConversation(original, options, "opaque-state")
+                    .getJSONObject("target").getString("kind"),
+            )
+            webView.postChatMessage("storeValue", "key" to "embed-chat-test-token", "value" to """{"conversationEnded":false}""")
             original.setPageLoaded(true)
             original.saveState(savedState)
         } finally {
@@ -527,7 +526,7 @@ class AgentChatControllerOptionsTest {
         val restored = createTestChatView(options = options, conversationState = "opaque-state")
         try {
             restored.initialize(savedState)
-            val target = initialConversation(shadowOf(restored.chatWebView())).getJSONObject("target")
+            val target = shadowOf(restored.chatWebView()).initialConversation().getJSONObject("target")
             assertEquals("none", target.getString("kind"))
         } finally {
             restored.dispose()
@@ -541,12 +540,10 @@ class AgentChatControllerOptionsTest {
         val savedState = Bundle()
         try {
             original.initialize()
-            val bridge = shadowOf(original.chatWebView()).getJavascriptInterface("AndroidSDK")
-            bridge.javaClass.getMethod("onConversationStart", String::class.java)
-                .invoke(bridge, "conv-abandoned")
+            val chat = shadowOf(original.chatWebView())
+            chat.postChatMessage("onConversationIDAvailable", "unprefixedConversationID" to "conv-abandoned")
             // New chat resets the embed's state and persists a record without a conversation ID.
-            bridge.javaClass.getMethod("storeValue", String::class.java, String::class.java)
-                .invoke(bridge, "embed-chat-test-token", """{"conversationEnded":false}""")
+            chat.postChatMessage("storeValue", "key" to "embed-chat-test-token", "value" to """{"conversationEnded":false}""")
             original.setPageLoaded(true)
             original.saveState(savedState)
         } finally {
@@ -556,7 +553,7 @@ class AgentChatControllerOptionsTest {
         val restored = createTestChatView(options = options)
         try {
             restored.initialize(savedState)
-            val target = initialConversation(shadowOf(restored.chatWebView())).getJSONObject("target")
+            val target = shadowOf(restored.chatWebView()).initialConversation().getJSONObject("target")
             assertEquals("none", target.getString("kind"))
         } finally {
             restored.dispose()
@@ -570,9 +567,8 @@ class AgentChatControllerOptionsTest {
         val savedState = Bundle()
         try {
             original.initialize()
-            val bridge = shadowOf(original.chatWebView()).getJavascriptInterface("AndroidSDK")
-            bridge.javaClass.getMethod("onConversationStart", String::class.java)
-                .invoke(bridge, "conv-other-agent")
+            val chat = shadowOf(original.chatWebView())
+            chat.postChatMessage("onConversationIDAvailable", "unprefixedConversationID" to "conv-other-agent")
             original.setPageLoaded(true)
             original.saveState(savedState)
         } finally {
@@ -585,7 +581,7 @@ class AgentChatControllerOptionsTest {
         )
         try {
             restored.initialize(savedState)
-            val target = initialConversation(shadowOf(restored.chatWebView())).getJSONObject("target")
+            val target = shadowOf(restored.chatWebView()).initialConversation().getJSONObject("target")
             assertEquals("none", target.getString("kind"))
         } finally {
             restored.dispose()
@@ -615,9 +611,25 @@ class AgentChatControllerOptionsTest {
         }
     }
 
-    private fun initialConversation(webView: ShadowWebView): JSONObject {
-        val bridge = webView.getJavascriptInterface("AndroidSDK")
-        return JSONObject(bridge.javaClass.getMethod("getInitialConversation").invoke(bridge) as String)
+    /** The initial conversation a view recreated from [original]'s current state loads with. */
+    private fun recreatedInitialConversation(
+        original: AgentChatView,
+        options: AgentChatControllerOptions,
+        conversationState: String? = null,
+        conversationID: String? = null,
+    ): JSONObject {
+        val savedState = Bundle().also(original::saveState)
+        val recreated = createTestChatView(
+            options = options,
+            conversationState = conversationState,
+            conversationID = conversationID,
+        )
+        try {
+            recreated.initialize(savedState)
+            return shadowOf(recreated.chatWebView()).initialConversation()
+        } finally {
+            recreated.dispose()
+        }
     }
 
     private fun assertCleanUrl(webView: ShadowWebView) {

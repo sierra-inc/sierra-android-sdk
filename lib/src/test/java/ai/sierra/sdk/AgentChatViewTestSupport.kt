@@ -6,6 +6,8 @@ import android.content.Context
 import android.webkit.WebView
 import android.widget.ProgressBar
 import androidx.test.core.app.ApplicationProvider
+import org.json.JSONObject
+import org.robolectric.shadows.ShadowWebView
 
 /**
  * Builds an uninitialized [AgentChatView] under Robolectric. The internal constructor takes an
@@ -46,3 +48,18 @@ internal fun AgentChatView.chatWebView(): WebView =
  */
 internal fun AgentChatView.loadingSpinner(): ProgressBar =
     children().filterIsInstance<ProgressBar>().single()
+
+/** Sends a `SierraAndroidChat` message from a frame on the chat origin, by default the main frame. */
+internal fun ShadowWebView.postChatMessage(
+    type: String,
+    vararg fields: Pair<String, Any>,
+    isMainFrame: Boolean = true,
+) {
+    val message = JSONObject().put("type", type)
+    fields.forEach { (name, value) -> message.put(name, value) }
+    ShadowWebViewCompat.postChatMessage(this, message, isMainFrame)
+}
+
+/** The `__sierraInitialConversation` global the next document load receives. */
+internal fun ShadowWebView.initialConversation(): JSONObject =
+    ShadowWebViewCompat.documentStartGlobal(this, "__sierraInitialConversation")

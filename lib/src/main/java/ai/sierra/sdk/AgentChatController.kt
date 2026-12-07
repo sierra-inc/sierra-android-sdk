@@ -22,6 +22,11 @@ import kotlinx.parcelize.IgnoredOnParcel
 import kotlinx.parcelize.Parcelize
 import org.json.JSONObject
 
+/** Built-in send glyph. */
+enum class SendButtonIcon(val value: String) {
+    PAPER_PLANE("paperPlane"),
+    ARROW_UP("arrowUp"),
+}
 
 /**
  * Controls whether the message label (speaker name and timestamp) is shown
@@ -482,6 +487,16 @@ data class AgentChatControllerOptions(
 
     /** Draw a 1px title-bar divider using chatStyle.colors.border. Defaults to false. */
     var showTitleBarDivider: Boolean = false,
+    /** Built-in send glyph. Null retains the paper plane. Full-button SVGs take precedence. */
+    var sendButtonIcon: SendButtonIcon? = null,
+    /** Bubble geometry overrides. Omitted fields preserve existing appearance. Ignored with hosted chat CSS. */
+    var bubbleStyle: ChatBubbleStyle? = null,
+    /**
+     * Padding on all four sides of the message list in pixels. Must be finite and nonnegative.
+     * Zero removes that padding; omission preserves existing padding.
+     * Ignored with hosted chat CSS.
+     */
+    var transcriptInset: Double? = null,
 ) : Parcelable {
     companion object {
         // A baseline instance with the hardcoded English defaults, used to detect which

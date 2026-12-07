@@ -5,7 +5,10 @@ package ai.sierra.sdk
 
 import android.content.Context
 import android.os.Build
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -58,6 +61,24 @@ internal fun buildVoiceOkHttpClient(
         .pingInterval(10, TimeUnit.SECONDS)
     customize?.invoke(builder)
     return builder.build()
+}
+
+/** Sends bootstrap through voice's OkHttp client, capped at the bootstrap deadline. */
+internal class OkHttpBootstrapTransport(client: OkHttpClient) : ExperienceBootstrapTransport {
+    private val client = client.newBuilder()
+        .callTimeout(ExperienceBootstrapClient.REQUEST_DEADLINE_MILLIS, TimeUnit.MILLISECONDS)
+        .build()
+
+    override fun post(url: String, body: String, userAgent: String): ExperienceBootstrapHttpResponse {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        return client.newCall(request).execute().use { response ->
+            ExperienceBootstrapHttpResponse(response.code, if (response.isSuccessful) response.body?.string() else null)
+        }
+    }
 }
 
 internal fun generateVoiceUserAgent(context: Context, isWebView: Boolean = false): String {

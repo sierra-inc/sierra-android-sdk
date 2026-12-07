@@ -5,7 +5,6 @@ package ai.sierra.sdk
 import android.net.Uri
 import android.os.Looper
 import androidx.fragment.app.FragmentActivity
-import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -20,7 +19,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
-import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -93,9 +91,7 @@ class AgentChatFragmentCompatibilityTest {
         )
         val original = addFragment(controller)
         val originalView = original.requireView() as AgentChatView
-        val originalBridge = shadowOf(originalView.chatWebView()).getJavascriptInterface("AndroidSDK")
-        originalBridge.javaClass.getMethod("onConversationStart", String::class.java)
-            .invoke(originalBridge, "conv-live-123")
+        shadowOf(originalView.chatWebView()).postChatMessage("onConversationIDAvailable", "unprefixedConversationID" to "conv-live-123")
         originalView.setPageLoaded(true)
         val savedState = activity.supportFragmentManager.saveFragmentInstanceState(original)
         activity.supportFragmentManager.beginTransaction().remove(original).commitNow()
@@ -113,9 +109,7 @@ class AgentChatFragmentCompatibilityTest {
         assertEquals("identity-token", webView.lastAdditionalHttpHeaders["X-Sierra-User-Identity-Token"])
         // PersistenceMode.NONE has no storage to resume from, so the bridge bootstrap must carry
         // the live conversation or recreation silently starts a new one.
-        val bridge = webView.getJavascriptInterface("AndroidSDK")
-        val target = JSONObject(bridge.javaClass.getMethod("getInitialConversation").invoke(bridge) as String)
-            .getJSONObject("target")
+        val target = webView.initialConversation().getJSONObject("target")
         assertEquals("conversationID", target.getString("kind"))
         assertEquals("conv-live-123", target.getString("conversationID"))
     }
@@ -126,9 +120,7 @@ class AgentChatFragmentCompatibilityTest {
         val fragment = addFragment(controller)
         val chatView = fragment.requireView() as AgentChatView
         val shadowWebView = shadowOf(chatView.chatWebView())
-        val bridge = shadowWebView.getJavascriptInterface("AndroidSDK")
-
-        bridge.javaClass.getMethod("onOpen").invoke(bridge)
+        shadowWebView.postChatMessage("onOpen")
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(shadowWebView.lastEvaluatedJavascript.contains("FOREGROUNDED"))
 
@@ -144,24 +136,6 @@ class AgentChatFragmentCompatibilityTest {
         controller.sendUserMessage("after destroy")
         assertEquals(lastScript, shadowWebView.lastEvaluatedJavascript)
         shadowOf(Looper.getMainLooper()).idle()
-    }
-
-    @Test
-    fun disposedViewIgnoresLateEmbedOpen() {
-        val fragment = addFragment(createController())
-        val chatView = fragment.requireView() as AgentChatView
-        val shadowWebView = shadowOf(chatView.chatWebView())
-        val bridge = shadowWebView.getJavascriptInterface("AndroidSDK")
-
-        bridge.javaClass.getMethod("onOpen", Boolean::class.javaPrimitiveType)
-            .invoke(bridge, false)
-        activity.supportFragmentManager.beginTransaction().remove(fragment).commitNow()
-
-        shadowOf(Looper.getMainLooper()).idle()
-        assertNull(shadowWebView.lastEvaluatedJavascript)
-
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
-        assertEquals(android.view.View.VISIBLE, chatView.loadingSpinner().visibility)
     }
 
     private fun addFragment(controller: AgentChatController): AgentChatFragment {

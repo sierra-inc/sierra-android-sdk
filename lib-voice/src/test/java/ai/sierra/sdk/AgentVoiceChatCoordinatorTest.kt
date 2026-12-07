@@ -23,7 +23,12 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(manifest = Config.NONE, sdk = [34])
+@Config(
+    manifest = Config.NONE,
+    sdk = [34],
+    instrumentedPackages = ["androidx.webkit"],
+    shadows = [ShadowChatWebViewFeature::class, ShadowChatWebViewCompat::class],
+)
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class AgentVoiceChatCoordinatorTest {
     @Test

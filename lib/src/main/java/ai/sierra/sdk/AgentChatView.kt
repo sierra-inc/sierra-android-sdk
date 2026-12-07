@@ -23,7 +23,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
-import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -44,6 +43,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.findViewTreeLifecycleOwner
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -124,9 +124,15 @@ class AgentChatView internal constructor(
     private val reconnectVoice: ReconnectVoiceAction? = null,
 ) : FrameLayout(context) {
     private val webView: WebView
-    // Set once in init, before the first load.
-    private var chatMessageListenerAdded = false
-    private var reconnectVoiceEnabled = false
+    private val chatOrigin =
+        Uri.parse(agentConfig.url).let { "${it.scheme}://${it.encodedAuthority}" }
+    // Without both features the SDK cannot keep startup data and bridge calls out of child frames,
+    // so the chat does not load at all.
+    private val chatBridgeSupported =
+        WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+    private val bootstrapScripts = mutableListOf<ScriptHandler>()
+    private val reconnectVoiceEnabled = reconnectVoice != null && chatBridgeSupported
     private val loadingSpinner: ProgressBar
     private val visibleWindowFrame = Rect()
     private val windowLocation = IntArray(2)
@@ -161,13 +167,9 @@ class AgentChatView internal constructor(
     private var hostResumed = false
     private var embedOpened = false
     private var reportedAppStatus: AppStatus? = null
-    // Written on the main thread and read by the WebView JavaScript bridge thread.
-    @Volatile
     private var currentUserIdentityToken = options.userIdentityToken?.takeIf { it.isNotEmpty() }
-    // What a recreated view resumes. Replaced as a whole (on the main thread during restore, then
-    // on the bridge thread) and snapshotted on the main thread, so a save never observes a
-    // half-applied transition.
-    @Volatile
+    // What a recreated view resumes. Replaced as a whole, so a save never observes a half-applied
+    // transition.
     private var resumeState = ResumeState()
     private var disposed = false
     private var initializeOnAttach = false
@@ -187,6 +189,7 @@ class AgentChatView internal constructor(
      * Used to pass selected file URIs back to the WebView's file input element.
      */
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var printWebView: WebView? = null
     // Tracks in-flight addAgentTags requests by callback ID, with a monotonic counter for IDs.
     // Both are confined to the main thread (addAgentTags marshals onto it before touching them).
     private val pendingAddAgentTagsCallbacks = mutableMapOf<String, PendingAddAgentTags>()
@@ -238,8 +241,9 @@ class AgentChatView internal constructor(
             WebView.startSafeBrowsing(context) {}
         }
         webView = createWebView()
-        chatMessageListenerAdded = addChatMessageListener()
-        reconnectVoiceEnabled = reconnectVoice != null && chatMessageListenerAdded
+        if (chatBridgeSupported) {
+            addChatMessageListener()
+        }
         loadingSpinner = ProgressBar(context).apply {
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -313,32 +317,16 @@ class AgentChatView internal constructor(
                     }
                 }
             }
-            addJavascriptInterface(
-                ChatWebViewInterface(
-                    context = context,
-                    storage = storage,
-                    listener = listener,
-                    chatView = this@AgentChatView,
-                    webView = this,
-                    conversationOptions = options.conversationOptions,
-                    initialConversation = ::buildInitialConversation,
-                    onConversationEndedInternal = onConversationEndedInternal,
-                ),
-                "AndroidSDK",
-            )
         }
     }
 
     /**
-     * Receives messages from the chat page's main frame only. New bridge messages go here instead
-     * of the `AndroidSDK` JavaScript interface, which every frame can call.
+     * Receives every web-to-native call. Unlike a JavaScript interface, WebView injects
+     * `SierraAndroidChat` only into frames on the chat origin, and this drops anything that is not
+     * from the main frame, so a child frame such as an MCP UI template cannot reach the host.
+     * WebView calls the listener on the main thread.
      */
-    private fun addChatMessageListener(): Boolean {
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            return false
-        }
-        val chatUri = Uri.parse(agentConfig.url)
-        val chatOrigin = "${chatUri.scheme}://${chatUri.encodedAuthority}"
+    private fun addChatMessageListener() {
         WebViewCompat.addWebMessageListener(
             webView,
             CHAT_MESSAGE_BRIDGE_NAME,
@@ -347,25 +335,179 @@ class AgentChatView internal constructor(
             if (!isMainFrame || disposed || message.type != WebMessageCompat.TYPE_STRING) {
                 return@addWebMessageListener
             }
-            val type = try {
-                JSONObject(message.data ?: return@addWebMessageListener).optString("type")
+            try {
+                handleChatMessage(JSONObject(message.data ?: return@addWebMessageListener))
             } catch (e: JSONException) {
                 Log.w(TAG, "Ignoring malformed chat message", e)
-                return@addWebMessageListener
-            }
-            when (type) {
-                // Check against the conversation the embed last reported, not page state: a
-                // recreated page or a new chat can still show an older control.
-                "onReconnectVoice" -> if (
-                    reconnectVoice != null &&
-                    resumeState.activeConversationID == withoutTypePrefix(reconnectVoice.conversationID)
-                ) {
-                    reconnectVoice.onReconnect()
-                }
-                "onNewConversation" -> listener?.onNewConversation()
             }
         }
-        return true
+    }
+
+    private fun handleChatMessage(message: JSONObject) {
+        when (message.optString("type")) {
+            "onOpen" -> {
+                onEmbedOpened()
+                val isNewConversation = message.optBoolean("isNewConversation", true)
+                if (isNewConversation) {
+                    // New conversation: the greeting is already rendered, so reveal now.
+                    showWebContent()
+                } else {
+                    // Resuming an existing conversation: keep the spinner up until the transcript
+                    // has rendered (onConversationReady) so we don't flash an empty greeting state.
+                    // A fallback guards against older embeds that never send onConversationReady.
+                    scheduleRevealFallback()
+                }
+                listener?.onOpen(isNewConversation)
+            }
+            "onConversationReady" -> showWebContent()
+            "onConversationIDAvailable" -> {
+                val conversationID = message.getString("unprefixedConversationID")
+                setActiveConversationID(conversationID)
+                listener?.onConversationStart(conversationID)
+            }
+            "onTransfer" -> {
+                val data = JSONObject(message.getString("dataJSONStr"))
+                val dataMap = mutableMapOf<String, String>()
+                data.optJSONArray("data")?.let { dataArray ->
+                    for (i in 0 until dataArray.length()) {
+                        val item = dataArray.getJSONObject(i)
+                        dataMap[item.getString("key")] = item.getString("value")
+                    }
+                }
+                listener?.onConversationTransfer(
+                    ConversationTransfer(
+                        data.optBoolean("isSynchronous"),
+                        data.optBoolean("isContactCenter"),
+                        dataMap,
+                    ),
+                )
+            }
+            "onUserMessage" -> listener?.onUserMessage()
+            "onAgentMessageEnd" -> listener?.onAgentMessageEnd()
+            "onExternalAgentJoin" -> listener?.onExternalAgentJoin(
+                message.optStringOrNull("externalConversationID"),
+                message.optStringOrNull("externalAgentID"),
+            )
+            "onEndChat" -> {
+                listener?.onConversationEnded()
+                onConversationEndedInternal?.invoke()
+            }
+            "onShowConversationList" -> {
+                markConversationListShown()
+                listener?.onShowConversationList()
+            }
+            "onHideConversationList" -> {
+                markConversationListHidden()
+                listener?.onHideConversationList()
+            }
+            "onPrint" -> printURL(message.getString("url"), message.getString("data"))
+            "storeValue" -> {
+                val key = message.getString("key")
+                val value = message.getString("value")
+                onEmbedStoredValue(key, value)
+                storage?.setItem(key, value)
+            }
+            "clearStorage" -> {
+                onEmbedClearedStorage()
+                storage?.clear()
+            }
+            "onSecretExpiry" -> {
+                val callbackId = message.getString("callbackId")
+                listener?.onSecretExpiry(message.getString("secretName")) { result ->
+                    resolveCallback(callbackId, result)
+                }
+            }
+            "onUserIdentityTokenExpiry" -> {
+                val callbackId = message.getString("callbackId")
+                listener?.onUserIdentityTokenExpiry { result ->
+                    resolveCallback(callbackId, result, ::setCurrentUserIdentityToken)
+                }
+            }
+            "onAddAgentTagsResult" -> onAddAgentTagsResult(
+                message.getString("callbackId"),
+                message.getBoolean("added"),
+            )
+            "onNewConversation" -> listener?.onNewConversation()
+            // Check against the conversation the embed last reported, not page state: a
+            // recreated page or a new chat can still show an older control.
+            "onReconnectVoice" -> if (
+                reconnectVoiceEnabled &&
+                reconnectVoice != null &&
+                resumeState.activeConversationID == withoutTypePrefix(reconnectVoice.conversationID)
+            ) {
+                reconnectVoice.onReconnect()
+            }
+        }
+    }
+
+    /** Replies to a web callback. Host callbacks can complete on any thread. */
+    private fun resolveCallback(
+        callbackId: String,
+        result: SecretExpiryResult,
+        onSuccess: ((String?) -> Unit)? = null,
+    ) {
+        val jsCode = when (result) {
+            is SecretExpiryResult.Success -> {
+                val valueJSON = result.value?.let { JSONObject.quote(it) } ?: "null"
+                "window.__sierraAndroidResolveCallback(${JSONObject.quote(callbackId)}, $valueJSON);"
+            }
+            is SecretExpiryResult.Error -> {
+                "window.__sierraAndroidResolveCallback(${JSONObject.quote(callbackId)}, null, ${JSONObject.quote(result.message)});"
+            }
+        }.escapeJsLineSeparators()
+        revealHandler.post {
+            if (result is SecretExpiryResult.Success) {
+                onSuccess?.invoke(result.value)
+            }
+            webView.evaluateJavascript(jsCode, null)
+        }
+    }
+
+    /** Prints the transcript the embed asks for. Loads only an https URL on the chat origin. */
+    private fun printURL(url: String, data: String) {
+        val uri = Uri.parse(url)
+        if (uri.scheme != "https" || "${uri.scheme}://${uri.encodedAuthority}" != chatOrigin) {
+            Log.w(TAG, "Rejected onPrint with an invalid or off-origin URL")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            WebView.startSafeBrowsing(context) {}
+        }
+        // A WebView only for printing, held until its PrintDocumentAdapter is passed to the
+        // PrintManager.
+        val printWebView = WebView(context)
+        this.printWebView = printWebView
+        // Sierra WebView hardening (CWE-693). Inlined adjacent to the WebView construction so
+        // SAST tools recognize the defenses; do not factor into a helper.
+        printWebView.settings.allowFileAccess = false
+        @Suppress("DEPRECATION")
+        printWebView.settings.allowFileAccessFromFileURLs = false
+        @Suppress("DEPRECATION")
+        printWebView.settings.allowUniversalAccessFromFileURLs = false
+        printWebView.settings.allowContentAccess = false
+        printWebView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        printWebView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest,
+            ) = false
+
+            override fun onPageFinished(view: WebView, url: String) {
+                val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+                printManager?.let {
+                    val jobName = "Chat Transcript"
+                    it.print(
+                        jobName,
+                        view.createPrintDocumentAdapter(jobName),
+                        PrintAttributes.Builder().build(),
+                    )
+                }
+                if (this@AgentChatView.printWebView === view) {
+                    this@AgentChatView.printWebView = null
+                }
+            }
+        }
+        printWebView.postUrl(url, data.toByteArray())
     }
 
     /** Loads the chat, restoring [savedInstanceState] when it contains compatible WebView state. */
@@ -379,6 +521,22 @@ class AgentChatView internal constructor(
         val stateToRestore = savedInstanceState ?: pendingRestoreState
         pendingRestoreState = null
 
+        if (!chatBridgeSupported) {
+            Log.e(TAG, "WebView does not support the secure chat bridge")
+            stopLoadingIndicator()
+            listener?.onConversationInitializationError()
+            return
+        }
+
+        // Chat does not apply the response yet, and it asks for no access token: only voice needs one,
+        // and every mint counts against the server's rate limits.
+        ExperienceBootstrapClient.shared.fetch(
+            agentConfig,
+            currentUserIdentityToken,
+            emptySet(),
+            generateUserAgent(context, isWebView = false),
+        ) {}
+
         if (stateToRestore != null && restoreCompatibleState(stateToRestore)) {
             return
         }
@@ -386,7 +544,45 @@ class AgentChatView internal constructor(
         val headers = currentUserIdentityToken?.let {
             mapOf("X-Sierra-User-Identity-Token" to it)
         } ?: emptyMap()
+        refreshBootstrapScripts()
         webView.loadUrl(buildChatUrl(), headers)
+    }
+
+    /**
+     * Replaces the document-start globals with ones built from current state, so every load sees
+     * the same identity, storage, and resume target as its request. Reloads that the page starts
+     * itself keep the last snapshot.
+     */
+    private fun refreshBootstrapScripts() {
+        bootstrapScripts.forEach { it.remove() }
+        bootstrapScripts.clear()
+        val globals = listOf(
+            "__sierraMobileCapabilities" to JSONObject()
+                .put("onUserIdentityTokenExpiry", true)
+                .put("chatMessageBridge", true),
+            "__sierraSyncStorage" to JSONObject(storage?.getAll().orEmpty()),
+            "__sierraInitialMemory" to buildInitialMemory(),
+            "__sierraInitialConversation" to buildInitialConversation(),
+        )
+        globals.mapTo(bootstrapScripts) { (name, value) ->
+            val json = value.toString().escapeJsLineSeparators()
+            // Unlike iOS user scripts, these have no main-frame-only option, and a same-origin
+            // child frame matches the origin rule.
+            WebViewCompat.addDocumentStartJavaScript(
+                webView,
+                "if (window === window.top) { window.$name = $json; }",
+                setOf(chatOrigin),
+            )
+        }
+    }
+
+    private fun buildInitialMemory(): JSONObject {
+        val variables = options.conversationOptions?.variables.orEmpty()
+        val secrets = options.conversationOptions?.secrets.orEmpty()
+        return JSONObject().apply {
+            if (variables.isNotEmpty()) put("variables", JSONObject(variables))
+            if (secrets.isNotEmpty()) put("secrets", JSONObject(secrets))
+        }
     }
 
     /** Initializes after hierarchy state restoration has a chance to run. */
@@ -520,7 +716,7 @@ class AgentChatView internal constructor(
         }
     }
 
-    private fun buildInitialConversation(): String {
+    private fun buildInitialConversation(): JSONObject {
         val target = JSONObject().put("kind", "none")
         val identity = currentUserIdentityToken
         val resume = resumeState
@@ -539,7 +735,7 @@ class AgentChatView internal constructor(
             if (reconnectVoiceEnabled && reconnectVoice != null) {
                 put("reconnectVoiceConversationID", withoutTypePrefix(reconnectVoice.conversationID))
             }
-        }.toString()
+        }
     }
 
     private fun buildChatUrl(): String {
@@ -576,6 +772,8 @@ class AgentChatView internal constructor(
         options.showSpeakerLabels?.let { brandMap["showBotName"] = it }
         options.showAvatars?.let { brandMap["showAvatars"] = it }
         options.hideBubbleTails?.let { brandMap["hideBubbleTails"] = it }
+        options.transcriptInset?.takeIf { it.isFinite() && it >= 0 }?.let { brandMap["transcriptInset"] = it }
+        options.bubbleStyle?.toJSON()?.takeIf { it.isNotEmpty() }?.let { brandMap["bubbleStyle"] = it }
         options.agentAvatarURL?.let { brandMap["agentAvatarURL"] = it }
         options.sendButtonSVG?.let { brandMap["sendButtonSVG"] = it }
         options.sendButtonDisabledSVG?.let { brandMap["sendButtonDisabledSVG"] = it }
@@ -662,8 +860,8 @@ class AgentChatView internal constructor(
         val locale = conversationOptions.locale ?: resources.configuration.locales[0]
         urlBuilder.appendQueryParameter("locale", locale.toLanguageTag())
         // Variables and secrets are intentionally not added to the URL. They are delivered to the
-        // web embed via the AndroidSDK.getInitialMemory() bridge method (see ChatWebViewInterface)
-        // so they cannot leak into device, proxy, or analytics logs.
+        // web embed as a document-start global (see refreshBootstrapScripts) so they cannot leak
+        // into device, proxy, or analytics logs.
         if (customGreeting != null) {
             urlBuilder.appendQueryParameter("greeting", customGreeting)
         }
@@ -743,6 +941,7 @@ class AgentChatView internal constructor(
         if (options.removeInputDivider) {
             urlBuilder.appendQueryParameter("removeInputDivider", "true")
         }
+        options.sendButtonIcon?.let { urlBuilder.appendQueryParameter("sendButtonIcon", it.value) }
         options.composerStyle?.toJSONString()?.let {
             urlBuilder.appendQueryParameter("composerStyle", it)
         }
@@ -881,6 +1080,7 @@ class AgentChatView internal constructor(
         }
         pageLoaded = true
         showWebContent()
+        refreshBootstrapScripts()
         webView.restoreState(savedInstanceState)
         return true
     }
@@ -911,7 +1111,7 @@ class AgentChatView internal constructor(
      * embed's onConversationReady signal. The scheduled fallback guards against older embeds that
      * never send that signal, so the spinner is not left up indefinitely.
      */
-    internal fun scheduleRevealFallback() {
+    private fun scheduleRevealFallback() {
         if (disposed || didRevealContent || revealFallbackRunnable != null) {
             return
         }
@@ -928,11 +1128,11 @@ class AgentChatView internal constructor(
         pageLoaded = loaded
     }
 
-    internal fun setCurrentUserIdentityToken(token: String?) {
+    private fun setCurrentUserIdentityToken(token: String?) {
         currentUserIdentityToken = token?.takeIf { it.isNotEmpty() }
     }
 
-    internal fun setActiveConversationID(id: String?) {
+    private fun setActiveConversationID(id: String?) {
         resumeState = resumeState.copy(
             activeConversationID = id?.takeIf { it.isNotEmpty() },
             conversationListShown = false,
@@ -944,7 +1144,7 @@ class AgentChatView internal constructor(
      * the embed persists a record without a conversation ID while resetting for a new chat, and
      * that write can land after the list callbacks.
      */
-    internal fun leaveInitialConversation() {
+    private fun leaveInitialConversation() {
         resumeState = resumeState.copy(activeConversationID = null, initialConversationConsumed = true)
     }
 
@@ -954,12 +1154,12 @@ class AgentChatView internal constructor(
      * list reports hiding). Dropping the list flag here keeps a save in that second window from
      * recreating onto the list.
      */
-    internal fun onEmbedClearedStorage() {
+    private fun onEmbedClearedStorage() {
         resumeState = ResumeState(initialConversationConsumed = true)
     }
 
     /** Opening the list also leaves the initial conversation; both land in one snapshot. */
-    internal fun markConversationListShown() {
+    private fun markConversationListShown() {
         resumeState = ResumeState(
             activeConversationID = null,
             initialConversationConsumed = true,
@@ -967,7 +1167,7 @@ class AgentChatView internal constructor(
         )
     }
 
-    internal fun markConversationListHidden() {
+    private fun markConversationListHidden() {
         resumeState = resumeState.copy(conversationListShown = false)
     }
 
@@ -977,7 +1177,7 @@ class AgentChatView internal constructor(
      * one, so the native mirror must drop the old ID at the same time or a recreation in that
      * window would resume the abandoned conversation.
      */
-    internal fun onEmbedStoredValue(key: String, value: String) {
+    private fun onEmbedStoredValue(key: String, value: String) {
         if (key != persistedConversationKey(agentConfig.token)) {
             return
         }
@@ -1001,7 +1201,7 @@ class AgentChatView internal constructor(
         dispatchAppStatusChange(AppStatus.BACKGROUNDED)
     }
 
-    internal fun onEmbedOpened() {
+    private fun onEmbedOpened() {
         embedOpened = true
         dispatchAppStatusChange(
             if (hostResumed) AppStatus.FOREGROUNDED else AppStatus.BACKGROUNDED,
@@ -1039,8 +1239,10 @@ class AgentChatView internal constructor(
         pendingAddAgentTagsCallbacks.clear()
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
-        if (chatMessageListenerAdded) {
+        if (chatBridgeSupported) {
             WebViewCompat.removeWebMessageListener(webView, CHAT_MESSAGE_BRIDGE_NAME)
+            bootstrapScripts.forEach { it.remove() }
+            bootstrapScripts.clear()
         }
         onDispose?.invoke(this)
     }
@@ -1104,7 +1306,11 @@ class AgentChatView internal constructor(
             """
             (function() {
                 const finish = function(added) {
-                    window.AndroidSDK.onAddAgentTagsResult(${JSONObject.quote(callbackId)}, Boolean(added));
+                    window.$CHAT_MESSAGE_BRIDGE_NAME.postMessage(JSON.stringify({
+                        type: 'onAddAgentTagsResult',
+                        callbackId: ${JSONObject.quote(callbackId)},
+                        added: Boolean(added),
+                    }));
                 };
                 const fail = function() { finish(false); };
                 const api = window.sierraAndroid;
@@ -1125,12 +1331,10 @@ class AgentChatView internal constructor(
         revealHandler.postDelayed(timeout, ADD_AGENT_TAGS_TIMEOUT_MS)
     }
 
-    internal fun onAddAgentTagsResult(callbackId: String, added: Boolean) {
-        revealHandler.post {
-            val pending = pendingAddAgentTagsCallbacks.remove(callbackId) ?: return@post
-            revealHandler.removeCallbacks(pending.timeout)
-            pending.callback(added)
-        }
+    private fun onAddAgentTagsResult(callbackId: String, added: Boolean) {
+        val pending = pendingAddAgentTagsCallbacks.remove(callbackId) ?: return
+        revealHandler.removeCallbacks(pending.timeout)
+        pending.callback(added)
     }
 
     fun showConversationList() {
@@ -1164,13 +1368,14 @@ class AgentChatView internal constructor(
 
 }
 
-private fun generateUserAgent(context: Context): String {
+private fun generateUserAgent(context: Context, isWebView: Boolean = true): String {
     val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
     val appVersion = packageInfo.versionName ?: "0"
     val appName = context.packageName
     val androidVersion = Build.VERSION.RELEASE
     val model = Build.MODEL
-    return "Sierra-Android-SDK ($appName/$appVersion $model/$androidVersion) WebView"
+    val suffix = if (isWebView) " WebView" else ""
+    return "Sierra-Android-SDK ($appName/$appVersion $model/$androidVersion)$suffix"
 }
 
 private class ChatWebViewClient(
@@ -1236,235 +1441,12 @@ private class ChatWebViewClient(
     }
 }
 
-private class ChatWebViewInterface(
-    private val context: Context,
-    private val storage: ConversationStorage?,
-    private val listener: ConversationEventListener?,
-    private val chatView: AgentChatView,
-    private val webView: WebView,
-    private val conversationOptions: ConversationOptions?,
-    private val initialConversation: () -> String,
-    private val onConversationEndedInternal: (() -> Unit)?,
-) {
-    private val handler = Handler(Looper.getMainLooper())
+private fun JSONObject.optStringOrNull(name: String): String? = if (isNull(name)) null else optString(name)
 
-    private fun handleOnOpen(isNewConversation: Boolean) {
-        handler.post {
-            chatView.onEmbedOpened()
-            if (isNewConversation) {
-                // New conversation: the greeting is already rendered, so reveal now.
-                chatView.showWebContent()
-            } else {
-                // Resuming an existing conversation: keep the spinner up until the transcript has
-                // rendered (onConversationReady) so we don't flash an empty greeting state. A
-                // fallback guards against older embeds that never send onConversationReady.
-                chatView.scheduleRevealFallback()
-            }
-        }
-        listener?.onOpen(isNewConversation)
-    }
-
-    @JavascriptInterface
-    fun onConversationReady() {
-        handler.post { chatView.showWebContent() }
-    }
-
-    @JavascriptInterface
-    fun onOpen() {
-        handleOnOpen(true)
-    }
-
-    @JavascriptInterface
-    fun onOpen(isNewConversation: Boolean) {
-        handleOnOpen(isNewConversation)
-    }
-
-    @JavascriptInterface
-    fun onTransfer(dataJSONStr: String) {
-        val dataJSON = try {
-            JSONObject(dataJSONStr)
-        } catch (e: JSONException) {
-            Log.e(TAG, "Cannot parse transfer JSON data", e)
-            return
-        }
-        val dataMap = mutableMapOf<String, String>()
-        dataJSON.optJSONArray("data")?.let { dataArray ->
-            for (i in 0 until dataArray.length()) {
-                val item = dataArray.getJSONObject(i)
-                dataMap[item.getString("key")] = item.getString("value")
-            }
-        }
-        listener?.onConversationTransfer(
-            ConversationTransfer(
-                dataJSON.optBoolean("isSynchronous"),
-                dataJSON.optBoolean("isContactCenter"),
-                dataMap,
-            ),
-        )
-    }
-
-    private fun createWebPrintJob(webView: WebView) {
-        (context.getSystemService(Context.PRINT_SERVICE) as? PrintManager)?.let { printManager ->
-            val jobName = "Chat Transcript"
-            printManager.print(
-                jobName,
-                webView.createPrintDocumentAdapter(jobName),
-                PrintAttributes.Builder().build(),
-            )
-        }
-    }
-
-    @JavascriptInterface
-    fun onPrint(url: String, data: String) {
-        var heldWebView: WebView? = null
-        fun doWebViewPrint() {
-            // Create a WebView object specifically for printing
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                WebView.startSafeBrowsing(context) {}
-            }
-            val printWebView = WebView(context)
-            // Sierra WebView hardening (CWE-693). Inlined adjacent to the WebView construction so
-            // SAST tools recognize the defenses; do not factor into a helper.
-            printWebView.settings.allowFileAccess = false
-            @Suppress("DEPRECATION")
-            printWebView.settings.allowFileAccessFromFileURLs = false
-            @Suppress("DEPRECATION")
-            printWebView.settings.allowUniversalAccessFromFileURLs = false
-            printWebView.settings.allowContentAccess = false
-            printWebView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            printWebView.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView,
-                    request: WebResourceRequest,
-                ) = false
-
-                override fun onPageFinished(view: WebView, url: String) {
-                    createWebPrintJob(view)
-                    heldWebView = null
-                }
-            }
-            printWebView.postUrl(url, data.toByteArray())
-            // Keep a reference to WebView object until you pass the PrintDocumentAdapter
-            // to the PrintManager
-            heldWebView = printWebView
-        }
-        handler.post { doWebViewPrint() }
-    }
-
-    @JavascriptInterface
-    fun onConversationStart(conversationID: String) {
-        chatView.setActiveConversationID(conversationID)
-        listener?.onConversationStart(conversationID)
-    }
-
-    @JavascriptInterface
-    fun onAgentMessageEnd() {
-        listener?.onAgentMessageEnd()
-    }
-
-    @JavascriptInterface
-    fun onExternalAgentJoin(externalConversationID: String?, externalAgentID: String?) {
-        listener?.onExternalAgentJoin(externalConversationID, externalAgentID)
-    }
-
-    @JavascriptInterface
-    fun onEndChat() {
-        listener?.onConversationEnded()
-        onConversationEndedInternal?.invoke()
-    }
-
-    @JavascriptInterface
-    fun onShowConversationList() {
-        chatView.markConversationListShown()
-        listener?.onShowConversationList()
-    }
-
-    @JavascriptInterface
-    fun onHideConversationList() {
-        chatView.markConversationListHidden()
-        listener?.onHideConversationList()
-    }
-
-    @JavascriptInterface
-    fun onAddAgentTagsResult(callbackId: String, added: Boolean) {
-        chatView.onAddAgentTagsResult(callbackId, added)
-    }
-
-    @JavascriptInterface
-    fun storeValue(key: String, value: String) {
-        chatView.onEmbedStoredValue(key, value)
-        storage?.setItem(key, value)
-    }
-
-    @JavascriptInterface
-    fun getStoredValue(key: String): String? = storage?.getItem(key)
-
-    @JavascriptInterface
-    fun clearStorage() {
-        chatView.onEmbedClearedStorage()
-        storage?.clear()
-    }
-
-    @JavascriptInterface
-    fun getInitialConversation(): String = initialConversation()
-
-    /**
-     * Returns the initial agent memory (variables and secrets) as a JSON string. These are
-     * delivered to the web embed via this bridge method instead of URL query parameters, so the
-     * values cannot leak into device, proxy, or analytics logs.
-     */
-    @JavascriptInterface
-    fun getInitialMemory(): String {
-        val memory = JSONObject()
-        conversationOptions?.variables?.takeIf { it.isNotEmpty() }?.let {
-            memory.put("variables", JSONObject(it))
-        }
-        conversationOptions?.secrets?.takeIf { it.isNotEmpty() }?.let {
-            memory.put("secrets", JSONObject(it))
-        }
-        return memory.toString()
-    }
-
-    @JavascriptInterface
-    fun onSecretExpiry(secretName: String, callbackId: String) {
-        listener?.onSecretExpiry(secretName) { result ->
-            resolveCallback(callbackId, result)
-        }
-    }
-
-    @JavascriptInterface
-    fun onUserIdentityTokenExpiry(callbackId: String) {
-        listener?.onUserIdentityTokenExpiry { result ->
-            resolveCallback(callbackId, result) { token ->
-                chatView.setCurrentUserIdentityToken(token)
-            }
-        }
-    }
-
-    private fun resolveCallback(
-        callbackId: String,
-        result: SecretExpiryResult,
-        onSuccess: ((String?) -> Unit)? = null,
-    ) {
-        val jsCode = when (result) {
-            is SecretExpiryResult.Success -> {
-                val valueJSON = result.value?.let { JSONObject.quote(it) } ?: "null"
-                "window.__sierraAndroidResolveCallback(${JSONObject.quote(callbackId)}, $valueJSON);"
-            }
-            is SecretExpiryResult.Error -> {
-                "window.__sierraAndroidResolveCallback(${JSONObject.quote(callbackId)}, null, ${JSONObject.quote(result.message)});"
-            }
-        }
-        handler.post {
-            if (result is SecretExpiryResult.Success) {
-                onSuccess?.invoke(result.value)
-            }
-            webView.evaluateJavascript(jsCode, null)
-        }
-    }
-}
-
-/** Matches the embed's `removeTypePrefix`, which it applies before reporting onConversationStart. */
+/**
+ * Matches the embed's `removeTypePrefix`, which it applies before reporting
+ * `unprefixedConversationID`.
+ */
 private fun withoutTypePrefix(id: String): String = id.substringAfter('-')
 
 private const val TAG = "AgentChatView"

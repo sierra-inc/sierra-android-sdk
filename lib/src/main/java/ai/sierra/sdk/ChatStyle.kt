@@ -31,6 +31,11 @@ data class ChatStyle (
     }
 }
 
+enum class ChatFontSmoothing(internal val value: String) {
+    AUTO("auto"),
+    ANTIALIASED("antialiased"),
+}
+
 /**
  * Typography settings for chat UI. Values set here take precedence over Agent Studio, which
  * provides the rest.
@@ -60,10 +65,17 @@ data class ChatStyleTypography(
 
     /** Typography overrides for the message input text. */
     val messageInput: ChatTextStyle? = null,
+
+    /**
+     * Font smoothing for styled chat screens, where supported. Null preserves current rendering.
+     * Auto restores browser-default smoothing. Does not affect unstyled chat or ChatKit.
+     */
+    val fontSmoothing: ChatFontSmoothing? = null,
 ) : Parcelable {
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     public fun toJSON(): Map<String, Any?> {
         val typography = mutableMapOf<String, Any?>()
+        fontSmoothing?.let { typography["fontSmoothing"] = it.value }
         fontFamily?.let { typography["fontFamily"] = it }
         fontSize?.let {
             typography["fontSize"] = it
@@ -289,6 +301,19 @@ data class ChatStyleColors(
      * `inputBorder` remains in use while focused.
      */
     @ColorInt val inputFocusBorder: Int? = null,
+
+    /**
+     * Opaque enabled fill of the built-in send button. Defaults to `userBubble`, including opacity.
+     * Ignored by custom send-button SVGs and ChatKit stylesheets.
+     */
+    @ColorInt val sendButtonBackground: Int? = null,
+
+    /**
+     * Opaque enabled glyph color. Defaults to `userBubbleText`, or the higher-contrast black or
+     * white when `sendButtonBackground` is set. Controller options select the glyph shape.
+     * Ignored by custom send-button SVGs and ChatKit stylesheets.
+     */
+    @ColorInt val sendButtonIcon: Int? = null,
 ) : Parcelable {
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     public fun toJSON(): Map<String, String> {
@@ -307,6 +332,8 @@ data class ChatStyleColors(
             "assistantBubbleText" to assistantBubbleText,
             "userBubble" to userBubble,
             "userBubbleText" to userBubbleText,
+            "sendButtonBackground" to sendButtonBackground,
+            "sendButtonIcon" to sendButtonIcon,
             "newChatButton" to newChatButton,
             "newChatButtonText" to newChatButtonText,
             "inputPlaceholder" to inputPlaceholder,

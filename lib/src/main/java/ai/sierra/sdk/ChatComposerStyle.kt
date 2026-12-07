@@ -118,6 +118,18 @@ data class ChatComposerStyle(
      * Negative values clamp to zero.
      */
     val actionButtonSpacing: Int? = null,
+
+    /**
+     * Send button corner radius in density-independent pixels. Zero is valid. Omit to keep
+     * current rounding. Full-button SVGs take precedence.
+     */
+    val sendButtonCornerRadius: Int? = null,
+
+    /**
+     * Show a disabled send-button background using inputText at 10% opacity and inputPlaceholder
+     * for the glyph. Defaults to false. Full-button SVGs take precedence.
+     */
+    val showDisabledSendButtonBackground: Boolean? = null,
 ) : Parcelable {
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     public fun toJSON(): Map<String, Any?> {
@@ -134,6 +146,8 @@ data class ChatComposerStyle(
         showActionDivider?.let { json["showActionDivider"] = it }
         shadow?.let { json["shadow"] = it.toJSON() }
         actionButtonSpacing?.let { json["actionButtonSpacing"] = it }
+        sendButtonCornerRadius?.takeIf { it >= 0 }?.let { json["sendButtonCornerRadius"] = it }
+        showDisabledSendButtonBackground?.let { json["showDisabledSendButtonBackground"] = it }
         return json
     }
 

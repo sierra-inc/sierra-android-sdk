@@ -84,6 +84,12 @@ interface ConversationEventListener : AgentEventListener {
     fun onConversationStart(conversationID: String) {}
 
     /**
+     * Callback invoked when a user message is added to the conversation, including messages
+     * sent with `sendUserMessage`. Also called once when a resumed conversation's history loads.
+     */
+    fun onUserMessage() {}
+
+    /**
      * Callback invoked when the virtual agent finishes replying to the user.
      * Not invoked for the greeting message.
      */
@@ -162,6 +168,12 @@ internal class MainThreadConversationEventListener(private val listener: Convers
     override fun onConversationStart(conversationID: String) {
         handler.post {
             listener?.onConversationStart(conversationID)
+        }
+    }
+
+    override fun onUserMessage() {
+        handler.post {
+            listener?.onUserMessage()
         }
     }
 

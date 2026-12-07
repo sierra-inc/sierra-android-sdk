@@ -25,6 +25,7 @@ class VoiceSessionManagerAuthTest {
                 headlessAPIToken = "headless-token",
                 oauthAccessToken = "oauth-token",
             ),
+            experienceAccessToken = "bootstrap-token",
         )
 
         val request = requestBuilder.build()
