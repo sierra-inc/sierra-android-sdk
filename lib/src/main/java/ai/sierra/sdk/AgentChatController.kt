@@ -1,5 +1,5 @@
 // Copyright Sierra
-@file:OptIn(SierraInternalApi::class)
+@file:OptIn(SierraInternalApi::class, ExperimentalNativeComposerApi::class)
 
 package ai.sierra.sdk
 
@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Parcelable
 import android.util.Log
 import android.view.LayoutInflater
@@ -497,6 +499,18 @@ data class AgentChatControllerOptions(
      * Ignored with hosted chat CSS.
      */
     var transcriptInset: Double? = null,
+
+    /**
+     * Experimental: this API may change in future releases.
+     *
+     * Hide the chat's text input and its upload controls so the app can show its own composer below
+     * the chat. The ended-conversation message and the new-chat button stay. Send messages with
+     * [AgentChatController.sendUserMessage] and drive the composer from
+     * [ConversationEventListener.onCanSendMessageChange] and
+     * [ConversationEventListener.onImageUploadChange]. Defaults to false.
+     */
+    @ExperimentalNativeComposerApi
+    var hideComposer: Boolean = false,
 ) : Parcelable {
     companion object {
         // A baseline instance with the hardcoded English defaults, used to detect which
@@ -668,6 +682,50 @@ class AgentChatController(
 
     fun sendUserMessage(message: String, attachments: List<UserAttachment> = emptyList()) {
         connectedView?.sendUserMessage(message, attachments)
+    }
+
+    /**
+     * Experimental: this API may change in future releases.
+     *
+     * Send a user message with optional custom attachments and images, and report whether the chat
+     * accepted it.
+     *
+     * The first send after the chat loads or a new conversation starts waits until the chat reports
+     * that it can accept a message, for at most 15 seconds, so the app can send as soon as it shows
+     * the chat. Later sends go to the chat at once. The chat holds one message sent during an agent
+     * turn and sends it when the turn ends; [onResult] fires when that message is sent. Another
+     * send while a message is held fails with [ChatSendException.Code.BUSY]. A send while no chat
+     * is shown or after the conversation ends fails with [ChatSendException.Code.NOT_READY];
+     * [ConversationEventListener.onCanSendMessageChange] reports when the chat can accept one.
+     *
+     * Images are downscaled and encoded off the main thread (see [UserImage]), then the chat checks them against the agent's upload
+     * settings and uploads them before the message is sent. During an agent turn, the chat waits
+     * for the turn to end before it checks the images, because the turn can change the settings.
+     * Chat web content that predates image sends fails with
+     * [ChatSendException.Code.UNSUPPORTED_WEB_VERSION] and sends nothing; text and custom
+     * attachments still send to that content.
+     *
+     * @param message Text to send on behalf of the user. May be empty when attachments or images
+     *   are present.
+     * @param attachments Optional custom attachments to include with the message.
+     * @param images Optional images to upload and send with the message.
+     * @param onResult Called once on the main thread: with null when the chat accepted the message
+     *   (not when the agent replied), or with the reason it was not sent.
+     */
+    @ExperimentalNativeComposerApi
+    fun sendUserMessage(
+        message: String,
+        attachments: List<UserAttachment> = emptyList(),
+        images: List<UserImage> = emptyList(),
+        onResult: (ChatSendException?) -> Unit,
+    ) {
+        val view = connectedView
+        if (view == null) {
+            val error = ChatSendException(ChatSendException.Code.NOT_READY, "The chat view has not been created.")
+            Handler(Looper.getMainLooper()).post { onResult(error) }
+            return
+        }
+        view.sendUserMessage(message, attachments, images, onResult)
     }
 
     /**

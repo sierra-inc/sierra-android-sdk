@@ -1,5 +1,5 @@
 // Copyright Sierra
-@file:OptIn(SierraInternalApi::class)
+@file:OptIn(SierraInternalApi::class, ExperimentalNativeComposerApi::class)
 
 package ai.sierra.sdk
 
@@ -51,6 +51,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.concurrent.thread
 
 internal fun createFileChooserIntent(
     context: Context,
@@ -169,8 +170,14 @@ class AgentChatView internal constructor(
     private var reportedAppStatus: AppStatus? = null
     private var currentUserIdentityToken = options.userIdentityToken?.takeIf { it.isNotEmpty() }
     // What a recreated view resumes. Replaced as a whole, so a save never observes a half-applied
-    // transition.
-    private var resumeState = ResumeState()
+    // transition. The embed does not report the list it shows on load, so that starts here.
+    private var resumeState = ResumeState(
+        conversationListShown = options.enableConversationList &&
+            options.showConversationListByDefault &&
+            currentUserIdentityToken != null &&
+            conversationState.isNullOrEmpty() &&
+            conversationID.isNullOrEmpty(),
+    )
     private var disposed = false
     private var initializeOnAttach = false
     private var initializationPosted = false
@@ -198,6 +205,35 @@ class AgentChatView internal constructor(
     private class PendingAddAgentTags(
         val callback: (Boolean) -> Unit,
         val timeout: Runnable,
+    )
+
+    // The chat's composer state from `onComposerStateChange`, or null until the loaded chat or the
+    // new conversation reports it. Chat web content that predates `onComposerStateChange` never
+    // sets it. composerStateConversationEnded is set when the conversation shown ends and cleared
+    // when a new composer state is awaited, so a waiting first send fails at once. Main thread only.
+    private var composerState: ComposerState? = null
+    private var composerStateConversationEnded = false
+
+    // Native-composer send state, confined to the main thread. sendReadyObserved is set once the
+    // chat first reports canSendMessage, or proves to be legacy content that never reports it.
+    // Sends wait for the chat only until then; later sends go straight to the chat, which answers
+    // notReady itself.
+    private var sendReadyObserved = false
+    private val sendReadyWaiters = mutableListOf<PendingSendReady>()
+    // Bumped on every send-state change so a bridge probe in flight during a change re-checks.
+    private var sendStateVersion = 0
+    private var bridgeProbeInFlight = false
+    private val pendingSendResults = mutableMapOf<String, PendingSendResult>()
+    private var nextSendCallbackID = 0
+
+    private class PendingSendReady(
+        val onReady: (ChatSendException?) -> Unit,
+        val timeout: Runnable,
+    )
+
+    private class PendingSendResult(
+        val requiresResult: Boolean,
+        val onResult: (ChatSendException?) -> Unit,
     )
 
     init {
@@ -391,13 +427,18 @@ class AgentChatView internal constructor(
             "onEndChat" -> {
                 listener?.onConversationEnded()
                 onConversationEndedInternal?.invoke()
+                composerStateConversationEnded = true
+                notifySendStateChanged()
             }
             "onShowConversationList" -> {
                 markConversationListShown()
+                updateSendReadyWaiters()
                 listener?.onShowConversationList()
             }
             "onHideConversationList" -> {
                 markConversationListHidden()
+                // The page reports this before the chat it opens posts its composer state.
+                awaitNewComposerState()
                 listener?.onHideConversationList()
             }
             "onPrint" -> printURL(message.getString("url"), message.getString("data"))
@@ -427,7 +468,19 @@ class AgentChatView internal constructor(
                 message.getString("callbackId"),
                 message.getBoolean("added"),
             )
-            "onNewConversation" -> listener?.onNewConversation()
+            "onNewConversation" -> {
+                awaitNewComposerState()
+                listener?.onNewConversation()
+            }
+            "onComposerStateChange" -> {
+                val state = ComposerState.fromBridgeMessage(message)
+                if (state != null) {
+                    onComposerStateChange(state)
+                } else {
+                    Log.w(TAG, "Ignoring onComposerStateChange without a state")
+                }
+            }
+            SEND_RESULT_MESSAGE_TYPE -> onSendUserMessageResult(message)
             // Check against the conversation the embed last reported, not page state: a
             // recreated page or a new chat can still show an older control.
             "onReconnectVoice" -> if (
@@ -559,7 +612,10 @@ class AgentChatView internal constructor(
         val globals = listOf(
             "__sierraMobileCapabilities" to JSONObject()
                 .put("onUserIdentityTokenExpiry", true)
-                .put("chatMessageBridge", true),
+                .put("chatMessageBridge", true)
+                // This SDK receives onComposerStateChange. Keep in sync with MobileCapabilities in
+                // web/sites/embed/pages/agent/{token}/mobile.tsx.
+                .put("composerState", true),
             "__sierraSyncStorage" to JSONObject(storage?.getAll().orEmpty()),
             "__sierraInitialMemory" to buildInitialMemory(),
             "__sierraInitialConversation" to buildInitialConversation(),
@@ -942,6 +998,9 @@ class AgentChatView internal constructor(
             urlBuilder.appendQueryParameter("removeInputDivider", "true")
         }
         options.sendButtonIcon?.let { urlBuilder.appendQueryParameter("sendButtonIcon", it.value) }
+        if (options.hideComposer) {
+            urlBuilder.appendQueryParameter("hideComposer", "true")
+        }
         options.composerStyle?.toJSONString()?.let {
             urlBuilder.appendQueryParameter("composerStyle", it)
         }
@@ -1206,6 +1265,7 @@ class AgentChatView internal constructor(
         dispatchAppStatusChange(
             if (hostResumed) AppStatus.FOREGROUNDED else AppStatus.BACKGROUNDED,
         )
+        notifySendStateChanged()
     }
 
     private fun dispatchAppStatusChange(status: AppStatus) {
@@ -1239,6 +1299,14 @@ class AgentChatView internal constructor(
         pendingAddAgentTagsCallbacks.clear()
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
+        val disposedError = ChatSendException(
+            ChatSendException.Code.NOT_READY,
+            "The chat view was disposed before the message was sent.",
+        )
+        finishSendReadyWaiters(disposedError)
+        val pendingSends = pendingSendResults.values.toList()
+        pendingSendResults.clear()
+        pendingSends.forEach { it.onResult(disposedError) }
         if (chatBridgeSupported) {
             WebViewCompat.removeWebMessageListener(webView, CHAT_MESSAGE_BRIDGE_NAME)
             bootstrapScripts.forEach { it.remove() }
@@ -1270,6 +1338,287 @@ class AgentChatView internal constructor(
             "sierraAndroid.sendUserMessage($messageJSON, JSON.parse($payload))",
             null,
         )
+    }
+
+    /**
+     * Experimental: this API may change in future releases.
+     *
+     * Sends a message once the chat can accept it and reports the result on the main thread. See
+     * [AgentChatController.sendUserMessage].
+     */
+    @ExperimentalNativeComposerApi
+    fun sendUserMessage(
+        message: String,
+        attachments: List<UserAttachment>,
+        images: List<UserImage>,
+        onResult: (ChatSendException?) -> Unit,
+    ) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            revealHandler.post { sendUserMessage(message, attachments, images, onResult) }
+            return
+        }
+        whenReadyToSend { error ->
+            if (error != null) {
+                onResult(error)
+                return@whenReadyToSend
+            }
+            if (images.isEmpty()) {
+                deliverUserMessage(message, attachments, null, onResult)
+                return@whenReadyToSend
+            }
+            val state = composerState
+            if (state == null) {
+                onResult(
+                    ChatSendException(
+                        ChatSendException.Code.UNSUPPORTED_WEB_VERSION,
+                        ChatSendException.UNSUPPORTED_WEB_VERSION_MESSAGE,
+                    ),
+                )
+                return@whenReadyToSend
+            }
+            val maxTotalBytes = state.imageUpload?.maxTotalBytes
+            thread(name = "SierraChatImageEncoder") {
+                // An uncaught error on this thread would crash the host app and skip onResult.
+                val imagesJSON = try {
+                    UserImage.encodeForBridge(images, maxTotalBytes)
+                } catch (e: OutOfMemoryError) {
+                    val sendError = ChatSendException(
+                        ChatSendException.Code.IMAGES_TOO_LARGE,
+                        "The images are too large to encode.",
+                    )
+                    revealHandler.post { onResult(sendError) }
+                    return@thread
+                } catch (e: Exception) {
+                    val sendError = e as? ChatSendException ?: ChatSendException(
+                        ChatSendException.Code.UNSUPPORTED_IMAGE_TYPE,
+                        "The images could not be encoded: ${e.message}",
+                    )
+                    revealHandler.post { onResult(sendError) }
+                    return@thread
+                }
+                revealHandler.post { deliverUserMessage(message, attachments, imagesJSON, onResult) }
+            }
+        }
+    }
+
+    /**
+     * Calls `sierraAndroid.sendUserMessage` and reports the `SendResult` it resolves with through
+     * the chat message listener. [imagesJSON] is the encoded image array, or null for none.
+     */
+    private fun deliverUserMessage(
+        message: String,
+        attachments: List<UserAttachment>,
+        imagesJSON: String?,
+        onResult: (ChatSendException?) -> Unit,
+    ) {
+        if (disposed) {
+            onResult(
+                ChatSendException(
+                    ChatSendException.Code.NOT_READY,
+                    "The chat view was disposed before the message was sent.",
+                ),
+            )
+            return
+        }
+        val messageJSON = JSONObject.quote(message).escapeJsLineSeparators()
+        val attachmentsJSON = serializedAttachments(attachments)
+        val callbackID = "sendUserMessage_${nextSendCallbackID++}"
+        pendingSendResults[callbackID] = PendingSendResult(
+            requiresResult = imagesJSON != null,
+            onResult = onResult,
+        )
+        val unsupportedMessage =
+            JSONObject.quote(ChatSendException.UNSUPPORTED_WEB_VERSION_MESSAGE)
+        webView.evaluateJavascript(
+            """
+            (function() {
+                const post = function(reply) {
+                    reply.type = '$SEND_RESULT_MESSAGE_TYPE';
+                    reply.callbackID = ${JSONObject.quote(callbackID)};
+                    window.$CHAT_MESSAGE_BRIDGE_NAME.postMessage(JSON.stringify(reply));
+                };
+                try {
+                    const api = window.sierraAndroid;
+                    const fn = api && api.sendUserMessage;
+                    if (typeof fn !== 'function') {
+                        post({ error: 'sendUserMessage is not available' });
+                        return;
+                    }
+                    const images = ${imagesJSON?.escapeJsLineSeparators() ?: "[]"};
+                    if (images.length > 0 && !(api.capabilities && api.capabilities.images)) {
+                        post({ result: { ok: false, error: {
+                            code: 'unsupportedWebVersion', message: $unsupportedMessage } } });
+                        return;
+                    }
+                    Promise.resolve(fn.call(api, $messageJSON, JSON.parse($attachmentsJSON),
+                        images.length > 0 ? images : undefined))
+                        .then(function(result) {
+                            post({ result: result === undefined ? null : result });
+                        }, function(error) {
+                            post({ error: String(error) });
+                        });
+                } catch (error) {
+                    post({ error: String(error) });
+                }
+            })();
+            """,
+            null,
+        )
+    }
+
+    private fun onSendUserMessageResult(body: JSONObject) {
+        val pending = pendingSendResults.remove(body.optString("callbackID")) ?: return
+        val error = if (body.has("error")) {
+            ChatSendException(
+                ChatSendException.Code.NOT_READY,
+                "Failed to send user message: ${body.optString("error")}",
+            )
+        } else {
+            ChatSendException.fromSendResult(body.opt("result"), pending.requiresResult)
+        }
+        pending.onResult(error)
+    }
+
+    private fun onComposerStateChange(state: ComposerState) {
+        val previous = composerState
+        composerState = state
+        if (state.canSendMessage) {
+            sendReadyObserved = true
+        }
+        if (previous?.canSendMessage != state.canSendMessage) {
+            listener?.onCanSendMessageChange(state.canSendMessage)
+        }
+        if (previous == null || previous.imageUpload != state.imageUpload) {
+            listener?.onImageUploadChange(state.imageUpload)
+        }
+        notifySendStateChanged()
+    }
+
+    /**
+     * Calls [onReady] with null once the loaded chat can accept a message, or at once after it
+     * first could. Fails with notReady when the conversation ends first, the conversation list
+     * shows, or the chat does not become ready within [SEND_READY_TIMEOUT_MS]. Legacy web content,
+     * which never reports its state, is ready as soon as its bridge exists.
+     */
+    private fun whenReadyToSend(onReady: (ChatSendException?) -> Unit) {
+        if (disposed) {
+            onReady(
+                ChatSendException(
+                    ChatSendException.Code.NOT_READY,
+                    "The chat view was disposed before the message was sent.",
+                ),
+            )
+            return
+        }
+        if (sendReadyObserved) {
+            onReady(null)
+            return
+        }
+        lateinit var waiter: PendingSendReady
+        val timeout = Runnable {
+            if (sendReadyWaiters.remove(waiter)) {
+                waiter.onReady(
+                    ChatSendException(
+                        ChatSendException.Code.NOT_READY,
+                        "The chat did not become ready to send in time.",
+                    ),
+                )
+            }
+        }
+        waiter = PendingSendReady(onReady, timeout)
+        sendReadyWaiters += waiter
+        revealHandler.postDelayed(timeout, SEND_READY_TIMEOUT_MS)
+        updateSendReadyWaiters()
+    }
+
+    /**
+     * A new conversation, or the chat opened from the conversation list, reports its own composer
+     * state once it is bound, and the first send waits for it.
+     */
+    private fun awaitNewComposerState() {
+        composerState = null
+        composerStateConversationEnded = false
+        sendReadyObserved = false
+        notifySendStateChanged()
+    }
+
+    private fun notifySendStateChanged() {
+        sendStateVersion++
+        updateSendReadyWaiters()
+    }
+
+    private fun updateSendReadyWaiters() {
+        if (disposed || sendReadyWaiters.isEmpty()) {
+            return
+        }
+        if (sendReadyObserved) {
+            finishSendReadyWaiters(null)
+            return
+        }
+        // Only a page that reports its composer state counts as ended here: older pages post
+        // `onEndChat` but not `onNewConversation`, so the flag would never clear for them.
+        if (composerStateConversationEnded && composerState != null) {
+            finishSendReadyWaiters(
+                ChatSendException(ChatSendException.Code.NOT_READY, "The conversation has ended."),
+            )
+            return
+        }
+        if (composerState != null) {
+            failSendReadyWaitersIfListShown()
+            return
+        }
+        if (!bridgeProbeInFlight) {
+            probeBridgeGeneration()
+        }
+    }
+
+    /**
+     * No chat is open while the list shows, so a waiting send must not go to the chat the user
+     * opens next. Legacy content keeps its behavior: the page answers the send itself.
+     */
+    private fun failSendReadyWaitersIfListShown() {
+        if (resumeState.conversationListShown) {
+            finishSendReadyWaiters(
+                ChatSendException(
+                    ChatSendException.Code.NOT_READY,
+                    "The conversation list is showing.",
+                ),
+            )
+        }
+    }
+
+    /**
+     * Asks the page which bridge it has: `legacy` web content has `sendUserMessage` but never
+     * reports `onComposerStateChange`; `composerState` content reports it once the chat is bound.
+     */
+    private fun probeBridgeGeneration() {
+        bridgeProbeInFlight = true
+        val probedVersion = sendStateVersion
+        webView.evaluateJavascript(BRIDGE_GENERATION_PROBE) { value ->
+            bridgeProbeInFlight = false
+            if (disposed) {
+                return@evaluateJavascript
+            }
+            if (value == "\"legacy\"") {
+                // Legacy content never reports readiness, so later sends skip the probe too.
+                sendReadyObserved = true
+                updateSendReadyWaiters()
+            } else if (sendStateVersion != probedVersion) {
+                // A state change arrived during the probe; check it now.
+                updateSendReadyWaiters()
+            } else {
+                failSendReadyWaitersIfListShown()
+            }
+        }
+    }
+
+    private fun finishSendReadyWaiters(error: ChatSendException?) {
+        val waiters = sendReadyWaiters.toList()
+        sendReadyWaiters.clear()
+        waiters.forEach {
+            revealHandler.removeCallbacks(it.timeout)
+            it.onReady(error)
+        }
     }
 
     private fun serializedAttachments(attachments: List<UserAttachment>): String =
@@ -1452,6 +1801,16 @@ private fun withoutTypePrefix(id: String): String = id.substringAfter('-')
 private const val TAG = "AgentChatView"
 // Keep in sync with AndroidWindow.SierraAndroidChat in web/sites/embed/pages/agent/{token}/mobile.tsx.
 private const val CHAT_MESSAGE_BRIDGE_NAME = "SierraAndroidChat"
+private const val SEND_RESULT_MESSAGE_TYPE = "onSendUserMessageResult"
+private const val BRIDGE_GENERATION_PROBE = """
+(function() {
+    const api = window.sierraAndroid;
+    if (!api || typeof api.sendUserMessage !== 'function') { return 'unavailable'; }
+    return api.capabilities && api.capabilities.composerState ? 'composerState' : 'legacy';
+})()
+"""
+/** How long a send waits for a loading chat before failing with notReady. */
+private const val SEND_READY_TIMEOUT_MS = 15_000L
 private const val STATE_PAGE_LOADED = "pageLoaded"
 private const val STATE_BRIDGE_BOOTSTRAP = "bridgeBootstrap"
 private const val STATE_ARGS = "args"

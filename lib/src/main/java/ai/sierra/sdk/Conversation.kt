@@ -1,4 +1,5 @@
 // Copyright Sierra
+@file:OptIn(ExperimentalNativeComposerApi::class)
 
 package ai.sierra.sdk
 
@@ -119,6 +120,28 @@ interface ConversationEventListener : AgentEventListener {
     fun onHideConversationList() {}
 
     /**
+     * Experimental: this API may change in future releases.
+     *
+     * Callback invoked on the main thread when the chat starts or stops accepting a message, and
+     * once after each chat loads. Enable the send button of a native composer from it when
+     * [AgentChatControllerOptions.hideComposer] is set. For ended and new chats, use
+     * [onConversationEnded] and [onNewConversation].
+     */
+    @ExperimentalNativeComposerApi
+    fun onCanSendMessageChange(enabled: Boolean) {}
+
+    /**
+     * Experimental: this API may change in future releases.
+     *
+     * Callback invoked on the main thread when the images the chat accepts with a message change,
+     * and once after each chat loads. [policy] is null when the agent takes no images. The agent
+     * sends its upload settings with each reply, so it is null in a new conversation until the
+     * agent's first reply, and can change after any reply.
+     */
+    @ExperimentalNativeComposerApi
+    fun onImageUploadChange(policy: ImageUploadPolicy?) {}
+
+    /**
      * Callback invoked on the main thread when the embedded WebView receives an SSL error.
      *
      * The default implementation cancels the request and should be sufficient for all normal and
@@ -224,6 +247,18 @@ internal class MainThreadConversationEventListener(private val listener: Convers
     override fun onHideConversationList() {
         handler.post {
             listener?.onHideConversationList()
+        }
+    }
+
+    override fun onCanSendMessageChange(enabled: Boolean) {
+        handler.post {
+            listener?.onCanSendMessageChange(enabled)
+        }
+    }
+
+    override fun onImageUploadChange(policy: ImageUploadPolicy?) {
+        handler.post {
+            listener?.onImageUploadChange(policy)
         }
     }
 
