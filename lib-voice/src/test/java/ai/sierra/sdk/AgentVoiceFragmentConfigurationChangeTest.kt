@@ -152,6 +152,33 @@ class AgentVoiceFragmentConfigurationChangeTest {
     }
 
     @Test
+    @Config(
+        shadows = [
+            AgentVoiceFirstMessageHoldTest.ShadowWebViewFeature::class,
+            AgentVoiceFirstMessageHoldTest.ShadowWebViewCompat::class
+        ]
+    )
+    fun textInputFirstMessageHoldKeepsTranscriptUnderCoverAfterConfigurationChange() {
+        val controller = AgentVoiceController(
+            agent = Agent(AgentConfig(token = "test-token")),
+            options = voiceOptions().apply {
+                holdLoadingUntilFirstMessageRenders = true
+                enableTextInput = true
+            }
+        )
+        val (activityController, _) = launchFragment(controller)
+
+        activityController.recreate()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val view = currentFragment(activityController).requireView()
+        assertTrue(view.requireDescendant<ProgressBar>().isShown)
+        val renderer = view.requireDescendant<VoiceRendererView>()
+        assertEquals(View.VISIBLE, renderer.visibility)
+        assertEquals(0, (renderer.parent as ViewGroup).indexOfChild(renderer))
+    }
+
+    @Test
     fun normalDestroyDisconnectsVoiceSessionAndDismissesOnce() {
         val dismissCount = AtomicInteger()
         val voiceController = createVoiceController(

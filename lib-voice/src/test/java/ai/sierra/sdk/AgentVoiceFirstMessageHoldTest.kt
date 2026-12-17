@@ -3,6 +3,7 @@
 
 package ai.sierra.sdk
 
+import ai.sierra.sdk.chatkit.voice.VoiceTextComposerView
 import ai.sierra.sdk.chatkit.voice.VoiceWaveformView
 import android.Manifest
 import android.os.Looper
@@ -191,6 +192,34 @@ class AgentVoiceFirstMessageHoldTest {
         assertTrue(fragment.waveform().isShown)
     }
 
+    @Test
+    fun textInputHoldsTranscriptUnderCoverUntilFirstCardRenders() {
+        lateinit var endButton: View
+        val fragment = launchFragment {
+            enableTextInput = true
+            useCompactControls = true
+            compactEndCallButtonProvider = { context -> View(context).also { endButton = it } }
+        }
+
+        assertLoadingHeld(fragment)
+        assertEquals(View.INVISIBLE, fragment.composer().visibility)
+        assertTrue(endButton.isShown && endButton.isEnabled)
+
+        fragment.onStartInitialAudioPlayback()
+        fragment.onReceiveConversationEvent(
+            AgentVoiceConversationEvent(messageId = "m1", eventType = "message", role = "agent", text = "Hi")
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+        fragment.onAttachmentRendered(cardRendered = false)
+
+        assertLoadingHeld(fragment)
+
+        fragment.onAttachmentRendered(cardRendered = true)
+
+        assertRendererRevealed(fragment)
+        assertTrue(fragment.composer().isShown)
+    }
+
     private fun assertLoadingHeld(fragment: AgentVoiceFragment) {
         assertTrue(fragment.spinner().isShown)
         assertFalse(fragment.waveform().isShown)
@@ -214,7 +243,7 @@ class AgentVoiceFirstMessageHoldTest {
         return dispatchTouchEvent(down).also { down.recycle() }
     }
 
-    private fun launchFragment(): AgentVoiceFragment {
+    private fun launchFragment(configure: AgentVoiceControllerOptions.() -> Unit = {}): AgentVoiceFragment {
         shadowOf(RuntimeEnvironment.getApplication())
             .grantPermissions(Manifest.permission.RECORD_AUDIO)
         val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
@@ -232,6 +261,7 @@ class AgentVoiceFirstMessageHoldTest {
                     }
                 )
             }
+            configure()
         }
         val created = AgentVoiceController(Agent(AgentConfig(token = "test-token")), options)
             .createFragment() as AgentVoiceFragment
@@ -252,6 +282,8 @@ class AgentVoiceFirstMessageHoldTest {
     private fun AgentVoiceFragment.waveform(): VoiceWaveformView = requireView().requireDescendant()
 
     private fun AgentVoiceFragment.renderer(): VoiceRendererView = requireView().requireDescendant()
+
+    private fun AgentVoiceFragment.composer(): VoiceTextComposerView = requireView().requireDescendant()
 
     private inline fun <reified T : View> View.requireDescendant(): T =
         collectDescendants(this, T::class.java).single()

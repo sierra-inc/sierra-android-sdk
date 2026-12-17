@@ -347,31 +347,12 @@ internal class VoiceSessionManager(
             return
         }
         registerNetworkCallback()
-        if (hasAppOAuthAccessToken) {
-            // The app's token stays the voice credential, so bootstrap runs only to keep the shared
-            // cache current, and the connection does not wait for it.
-            bootstrapClient.fetch(config, userIdentityToken, emptySet(), voiceUserAgent(), bootstrapTransport) {}
-        }
+        // Bootstrap runs only to keep the shared cache current, so the connection does not wait for it.
+        bootstrapClient.fetch(config, userIdentityToken, voiceUserAgent(), bootstrapTransport) {}
         openWebSocket(isReconnect = false)
     }
 
-    /** An app-supplied OAuth token wins over the bootstrap token. */
-    private val hasAppOAuthAccessToken: Boolean
-        get() = !config.oauthAccessToken.isNullOrEmpty()
-
     private fun voiceUserAgent(): String = generateVoiceUserAgent(AppContextHolder.applicationContext)
-
-    /**
-     * Main thread. When the server rejects the handshake and the app passed no OAuth token, the
-     * cached token state is cleared: a bootstrap token it rejected (for example, after the agent
-     * leaves the allowlist) is not reused, and a cached "no token" result, which an allowlisted bot
-     * gets when a mint fails, is fetched again. A network failure keeps the token.
-     */
-    private fun invalidateRejectedBootstrapToken(handshakeStatusCode: Int?) {
-        if (!hasAppOAuthAccessToken && (handshakeStatusCode == 401 || handshakeStatusCode == 403)) {
-            bootstrapClient.invalidateAccessToken(config)
-        }
-    }
 
     /** Main thread. Reconnects as soon as the device rejoins a network after a drop. */
     private fun registerNetworkCallback() {
@@ -439,39 +420,17 @@ internal class VoiceSessionManager(
             connectionGeneration.incrementAndGet()
         }
         cancelOpenTimeout()
-        val userAgent = voiceUserAgent()
-        if (hasAppOAuthAccessToken) {
-            scheduleOpenTimeout(generation, isReconnect, includesBootstrap = false)
-            startWebSocket(generation, isReconnect, userAgent, experienceAccessToken = null)
-            return
-        }
-        scheduleOpenTimeout(generation, isReconnect, includesBootstrap = true)
-        // The server checks the token only when the socket opens, so every connection, including a
-        // reconnect, asks for a token that outlives the connect.
-        bootstrapClient.fetch(
-            config,
-            userIdentityToken,
-            setOf(ExperienceBootstrapCapability.ACCESS_TOKEN),
-            userAgent,
-            bootstrapTransport,
-        ) { result ->
-            // A timeout, reconnect, or disconnect while bootstrap ran replaced this connection.
-            if (generation != connectionGeneration.get() || !isSessionRunning) return@fetch
-            startWebSocket(generation, isReconnect, userAgent, result.accessToken)
-        }
+        scheduleOpenTimeout(generation, isReconnect)
+        startWebSocket(generation, isReconnect, voiceUserAgent())
     }
 
     /**
      * Main thread. The socket has no read timeout and pings start only once it is open, so a
      * connection that never receives `opened` would otherwise wait forever. A reconnect timeout uses
-     * up an attempt. A first-connection timeout is followed by the full reconnect schedule. When
-     * the attempt waits on bootstrap, the timeout adds bootstrap's deadline, so bootstrap does not
-     * use up the socket's time but a stuck bootstrap (for example, a blocking DNS lookup) still ends.
+     * up an attempt. A first-connection timeout is followed by the full reconnect schedule.
      */
-    private fun scheduleOpenTimeout(generation: Int, isReconnect: Boolean, includesBootstrap: Boolean) {
-        val socketTimeoutMillis = if (isReconnect) RECONNECT_OPEN_TIMEOUT_MILLIS else FIRST_CONNECTION_OPEN_TIMEOUT_MILLIS
-        val openTimeoutMillis = socketTimeoutMillis +
-            if (includesBootstrap) ExperienceBootstrapClient.REQUEST_DEADLINE_MILLIS else 0L
+    private fun scheduleOpenTimeout(generation: Int, isReconnect: Boolean) {
+        val openTimeoutMillis = if (isReconnect) RECONNECT_OPEN_TIMEOUT_MILLIS else FIRST_CONNECTION_OPEN_TIMEOUT_MILLIS
         val timeout = Runnable {
             openTimeout = null
             handleConnectionLost(
@@ -490,7 +449,6 @@ internal class VoiceSessionManager(
         generation: Int,
         isReconnect: Boolean,
         userAgent: String,
-        experienceAccessToken: String?,
     ) {
         var svpPath = "${config.apiHost.voiceBaseURL}/chat/voice/svp/${config.token}"
         if (!config.target.isNullOrEmpty()) {
@@ -504,7 +462,7 @@ internal class VoiceSessionManager(
         val requestBuilder = Request.Builder()
             .url(wsURL)
             .header("User-Agent", userAgent)
-        applySvpAuthentication(requestBuilder, config, experienceAccessToken)
+        applySvpAuthentication(requestBuilder, config)
 
         webSocket = okHttpClient.newWebSocket(requestBuilder.build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -590,7 +548,6 @@ internal class VoiceSessionManager(
             // Cancelling a socket that is still connecting reports another failure for it; ignore it.
             connectionGeneration.incrementAndGet()
         }
-        invalidateRejectedBootstrapToken(handshakeStatusCode)
         webSocket?.cancel()
         webSocket = null
         cancelOpenTimeout()
@@ -1420,13 +1377,8 @@ private const val RECONNECT_JITTER = 0.2
 internal fun shouldResumeOnReconnect(hasDeliveredSessionInfo: Boolean, startedAsResume: Boolean): Boolean =
     hasDeliveredSessionInfo || startedAsResume
 
-/** [experienceAccessToken] is the bootstrap token, used only when [AgentConfig.oauthAccessToken] is absent. */
-internal fun applySvpAuthentication(
-    requestBuilder: Request.Builder,
-    config: AgentConfig,
-    experienceAccessToken: String? = null,
-) {
-    val bearerToken = config.oauthAccessToken?.takeIf { it.isNotEmpty() } ?: experienceAccessToken
+internal fun applySvpAuthentication(requestBuilder: Request.Builder, config: AgentConfig) {
+    val bearerToken = config.oauthAccessToken
     @Suppress("DEPRECATION")
     val headlessAPIToken = config.headlessAPIToken
     if (!bearerToken.isNullOrEmpty()) {

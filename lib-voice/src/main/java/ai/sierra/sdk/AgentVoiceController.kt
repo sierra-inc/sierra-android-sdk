@@ -293,8 +293,9 @@ public data class AgentVoiceControllerOptions(
      * seconds after the voice session starts, whichever comes first. When the wait ends, the
      * screen shows what it would show with this option off. While waiting, the loading screen
      * uses `backgroundColor` if it is opaque, and the theme's `android:colorBackground` otherwise.
-     * Has no effect when `enableTextInput` is true, since the transcript would show the message
-     * first. Defaults to `false`.
+     * With `enableTextInput`, the transcript loads under the loading indicator and the text
+     * composer is hidden until the wait ends; the mute and end-call controls stay usable. Text
+     * bubbles alone do not end the wait. Defaults to `false`.
      */
     var holdLoadingUntilFirstMessageRenders: Boolean = false
 ) : Parcelable {
@@ -853,10 +854,11 @@ internal class AgentVoiceFragment : Fragment(), VoiceSessionDelegate, VoiceRende
         )
         voiceSession = session
         secretRefreshOrchestrator = SecretRefreshOrchestrator(session, voiceCallbacks)
+        // The hold starts first so a text-input transcript is created under the loading cover.
+        beginFirstMessageHoldIfNeeded()
         if (options.enableTextInput) {
             ensureRendererLoaded()
         }
-        beginFirstMessageHoldIfNeeded()
         session.connect()
         updateUIForState(VoiceSessionManager.State.CONNECTING)
     }
@@ -894,10 +896,10 @@ internal class AgentVoiceFragment : Fragment(), VoiceSessionDelegate, VoiceRende
             deliverVoiceEndedIfNeeded()
             return
         }
+        resumeFirstMessageHoldIfNeeded()
         if (options.enableTextInput) {
             ensureRendererLoaded()
         }
-        resumeFirstMessageHoldIfNeeded()
         updateUIForState(session.currentState)
         // onStartReconnecting fired for the previous view, so restore its banner here.
         if (session.isReconnecting && controlState == ControlState.ACTIVE) {
@@ -1774,7 +1776,7 @@ internal class AgentVoiceFragment : Fragment(), VoiceSessionDelegate, VoiceRende
     }
 
     private fun beginFirstMessageHoldIfNeeded() {
-        if (!options.holdLoadingUntilFirstMessageRenders || options.enableTextInput) {
+        if (!options.holdLoadingUntilFirstMessageRenders) {
             return
         }
         firstMessageHoldDeadlineUptimeMs = SystemClock.uptimeMillis() + firstMessageHoldTimeoutMs
@@ -1794,6 +1796,12 @@ internal class AgentVoiceFragment : Fragment(), VoiceSessionDelegate, VoiceRende
         // Keeps touches from reaching the covered WebView. A touch listener, unlike isClickable, does
         // not give TalkBack a click action that does nothing.
         placeholderContainer.setOnTouchListener(consumeTouchListener)
+        // The composer stays out of the loading screen; invisible rather than gone so the end-call
+        // control beside it keeps its place and stays usable.
+        textComposerView?.let { composer ->
+            updateTextComposerEditingState(isEditing = false)
+            composer.visibility = View.INVISIBLE
+        }
         ensureRendererLoaded()
         armFirstMessageHoldTimeout()
     }
@@ -1825,6 +1833,7 @@ internal class AgentVoiceFragment : Fragment(), VoiceSessionDelegate, VoiceRende
         mainHandler.removeCallbacks(firstMessageHoldTimeoutRunnable)
         placeholderContainer.background = null
         placeholderContainer.setOnTouchListener(null)
+        textComposerView?.visibility = View.VISIBLE
         rendererView?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         rendererView?.descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         if (hasAttachmentAwaitingReveal) {

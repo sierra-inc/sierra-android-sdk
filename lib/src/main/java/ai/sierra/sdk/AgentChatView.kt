@@ -581,12 +581,10 @@ class AgentChatView internal constructor(
             return
         }
 
-        // Chat does not apply the response yet, and it asks for no access token: only voice needs one,
-        // and every mint counts against the server's rate limits.
+        // Chat does not apply the response yet.
         ExperienceBootstrapClient.shared.fetch(
             agentConfig,
             currentUserIdentityToken,
-            emptySet(),
             generateUserAgent(context, isWebView = false),
         ) {}
 
